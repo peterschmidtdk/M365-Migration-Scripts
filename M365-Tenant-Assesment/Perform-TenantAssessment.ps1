@@ -6,10 +6,10 @@
         Peter Schmidt
 
         .VERSION
-        2.9
+        2.10
 
         .LAST UPDATED
-        2026-03-16
+        2026-07-23
 
        Please fully read and test any scripts before running in your production environment!
 
@@ -40,6 +40,32 @@
 
         .MODIFICATIONS
         .VERSION
+        2.10 - 2026-07-23
+        - Cross-platform MX lookup: Resolve-DnsName is Windows-only, so the MX Records section now
+          falls back to `dig` then `nslookup` on macOS/Linux, keeping the MX Records tab populated.
+        - Cross-platform auth: added -CertificatePath / -CertificatePassword parameter set so the
+          script can authenticate from a .pfx certificate file on macOS/Linux (where the Windows
+          "cert:" PSDrive does not exist). The original thumbprint / cert-store path is unchanged
+          and remains the default on Windows.
+        - Fixed Graph access-token handling for Az.Accounts 5.x: Get-AzAccessToken now
+          returns .Token as a SecureString by default, and the old "[string]$tokenObject.Token"
+          cast produced the literal "System.Security.SecureString", breaking every REST-based
+          usage report (OneDrive/SharePoint/Mailbox/M365 Apps) with a 401. The plaintext token
+          is now extracted correctly from the SecureString, with a fallback for older Az versions.
+        - Fixed broken Mailbox Permissions block (-IncludeMailboxPermissions): mailbox
+          permission entries were never added (invalid ".Add(...) = ..." assignment),
+          $RecipientPermissions was never populated so recipient permissions were skipped
+          entirely, and a missing closing brace caused $ProgressTracker++ to run once per
+          mailbox. Both permission loops now add correctly and the progress counter
+          increments once per phase.
+        - Fixed SharePoint-to-Team correlation: replaced the misused collection operator
+          "-contains" (against a string) with "-eq" so Site.TeamID is matched correctly.
+        - Security: clear the plaintext Graph access token from memory and disconnect the
+          Microsoft Graph and Exchange Online sessions at the end of the run.
+        - Performance: converted the remaining "array += " accumulators ($MailboxStats,
+          $ArchiveStats, $CAOutput, $MXRecordsObject) to Generic Lists, matching the
+          rest of the 2.9 performance work.
+
         2.9 - 2026-03-12
         - Fixed mailbox size/item count missing for Shared, Room, and Equipment mailboxes:
           replaced fragile TotalItemSize string parsing (.Split etc.) with direct
@@ -101,8 +127,16 @@
         Required - Directory (Tenant) ID of the Azure AD Tenant
 
         .PARAMETER certificateThumbprint
-        Required - Thumbprint of the certificate generated from the prepare-tenantassessment.ps1 script
-        
+        Required (Windows) - Thumbprint of the certificate generated from the prepare-tenantassessment.ps1
+        script. The certificate is looked up in cert:\CurrentUser\My. Use this on Windows.
+
+        .PARAMETER CertificatePath
+        Required (macOS/Linux) - Path to a .pfx certificate file used for authentication. Use this instead
+        of -certificateThumbprint on platforms without the Windows certificate store.
+
+        .PARAMETER CertificatePassword
+        Optional - SecureString password protecting the .pfx file supplied via -CertificatePath.
+
         .PARAMETER IncludeGroupMembership
         Optional - Switch to include group membership in the report
 
@@ -119,17 +153,33 @@
         Optional - Switch to include Planner plans in the report
 
         .EXAMPLE
+        # Windows (certificate store, by thumbprint)
         Perform-TenantAssessment.ps1 -ClientId "12345678-1234-1234-1234-123456789012" -TenantId "12345678-1234-1234-1234-123456789012" -certificateThumbprint "1234567890123456789012345678901234567890" -IncludeGroupMembership -IncludeMailboxPermissions -IncludeDocumentLibraries -IncludeLists -IncludePlans
+
+        .EXAMPLE
+        # macOS/Linux (certificate file). Prompt for the .pfx password securely:
+        $pw = Read-Host "PFX password" -AsSecureString
+        Perform-TenantAssessment.ps1 -ClientId "12345678-1234-1234-1234-123456789012" -TenantId "12345678-1234-1234-1234-123456789012" -CertificatePath "./TenantAssessment.pfx" -CertificatePassword $pw
 
     #>
 
+# NOTE: ClientId / TenantId / certificate parameters are optional here so that any values
+# not passed on the command line can be filled from assessment-config.json (see below).
+# Required values are validated after the config file is loaded.
+[CmdletBinding()]
 Param(
-    [parameter(Mandatory = $true)]
-    $clientId,
-    [parameter(Mandatory = $true)]
-    $tenantId,
-    [parameter(Mandatory = $true)]
-    $certificateThumbprint,
+    [parameter(Mandatory = $false)]
+    [string]$clientId,
+    [parameter(Mandatory = $false)]
+    [string]$tenantId,
+    # Windows: certificate is looked up by thumbprint in cert:\CurrentUser\My
+    [parameter(Mandatory = $false)]
+    [string]$certificateThumbprint,
+    # macOS/Linux (or Windows): authenticate from a .pfx certificate file instead of the cert store
+    [parameter(Mandatory = $false)]
+    [string]$CertificatePath,
+    [parameter(Mandatory = $false)]
+    [System.Security.SecureString]$CertificatePassword,
     [parameter(Mandatory = $false)]
     [switch]$IncludeGroupMembership = $false,
     [parameter(Mandatory = $false)]
@@ -142,11 +192,97 @@ Param(
     [switch]$IncludePlans = $false
 )
 
+# === Load defaults from assessment-config.json (next to this script) ===
+# Any value not supplied on the command line falls back to the config file, so you can
+# run the script with no arguments once the config is filled in. See assessment-config.example.json.
+$ConfigPath = Join-Path $PSScriptRoot 'assessment-config.json'
+if (Test-Path -LiteralPath $ConfigPath) {
+    try {
+        $config = Get-Content -LiteralPath $ConfigPath -Raw | ConvertFrom-Json
+        if (-not $clientId              -and $config.ClientId)              { $clientId              = $config.ClientId }
+        if (-not $tenantId              -and $config.TenantId)              { $tenantId              = $config.TenantId }
+        if (-not $certificateThumbprint -and $config.CertificateThumbprint) { $certificateThumbprint = $config.CertificateThumbprint }
+        if (-not $CertificatePath       -and $config.CertificatePath)       { $CertificatePath       = $config.CertificatePath }
+    }
+    catch {
+        Write-Host "Warning: could not parse '$ConfigPath': $($_.Exception.Message)" -ForegroundColor Yellow
+    }
+}
+
+# === Validate required values (after config load) ===
+if (-not $clientId) { throw "ClientId is required. Pass -ClientId or set 'ClientId' in assessment-config.json." }
+if (-not $tenantId) { throw "TenantId is required. Pass -TenantId or set 'TenantId' in assessment-config.json." }
+
+# Resolve a relative CertificatePath against the current directory, then the script folder
+if ($CertificatePath -and -not [System.IO.Path]::IsPathRooted($CertificatePath)) {
+    if (Test-Path -LiteralPath $CertificatePath) {
+        $CertificatePath = (Resolve-Path -LiteralPath $CertificatePath).Path
+    }
+    elseif (Test-Path -LiteralPath (Join-Path $PSScriptRoot $CertificatePath)) {
+        $CertificatePath = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot $CertificatePath)).Path
+    }
+}
+
+# Decide auth mode: certificate file takes precedence over cert-store thumbprint
+$UseCertificateFile = [bool]$CertificatePath
+if (-not $UseCertificateFile -and -not $certificateThumbprint) {
+    throw "No certificate specified. Provide -CertificatePath (a .pfx file) or -certificateThumbprint (Windows cert store), on the command line or in assessment-config.json."
+}
+if ($CertificatePath -and $certificateThumbprint) {
+    Write-Host "Both a certificate file and a thumbprint were supplied; using the certificate file." -ForegroundColor Yellow
+}
+# Prompt for the .pfx password if using a certificate file and none was provided
+if ($UseCertificateFile -and (-not $CertificatePassword -or $CertificatePassword.Length -eq 0)) {
+    $CertificatePassword = Read-Host "Enter the .pfx password" -AsSecureString
+}
+
 # === Runtime timer: record start time ===
 $ScriptStartTime = Get-Date
 
 function UpdateProgress {
     Write-Progress -Activity "Tenant Assessment in Progress" -Status "Processing Task $ProgressTracker of $($TotalProgressTasks): $ProgressStatus" -PercentComplete (($ProgressTracker / $TotalProgressTasks) * 100)
+}
+
+function Get-MxRecordsCompat {
+    # Cross-platform MX lookup: use Resolve-DnsName on Windows, fall back to
+    # `dig` then `nslookup` on macOS/Linux (Resolve-DnsName is Windows-only).
+    param([string]$DomainName)
+
+    if (Get-Command Resolve-DnsName -ErrorAction SilentlyContinue) {
+        return Resolve-DnsName -Name $DomainName -Type MX -ErrorAction SilentlyContinue
+    }
+
+    $records = [System.Collections.Generic.List[Object]]::new()
+
+    if (Get-Command dig -ErrorAction SilentlyContinue) {
+        foreach ($line in (& dig +short $DomainName MX 2>$null)) {
+            if ($line -match '^\s*(\d+)\s+(\S+?)\.?\s*$') {
+                $records.Add([pscustomobject]@{
+                    Name         = $DomainName
+                    Type         = 'MX'
+                    Preference   = [int]$Matches[1]
+                    NameExchange = $Matches[2]
+                })
+            }
+        }
+        return $records
+    }
+
+    if (Get-Command nslookup -ErrorAction SilentlyContinue) {
+        foreach ($line in (& nslookup -type=MX $DomainName 2>$null)) {
+            if ($line -match 'mail exchanger\s*=\s*(\d+)\s+(\S+?)\.?\s*$') {
+                $records.Add([pscustomobject]@{
+                    Name         = $DomainName
+                    Type         = 'MX'
+                    Preference   = [int]$Matches[1]
+                    NameExchange = $Matches[2]
+                })
+            }
+        }
+        return $records
+    }
+
+    return $null
 }
 
 $ProgressTracker    = 1
@@ -202,28 +338,72 @@ $ProgressTracker++
 
 # Connect to Graph using Az.Accounts + AccessToken (avoid ClientCertificateCredential path)
 try {
-    $CertificatePath = "cert:\CurrentUser\My\$CertificateThumbprint"
-    $Certificate     = Get-Item $CertificatePath -ErrorAction Stop
+    if ($UseCertificateFile) {
+        # Cross-platform (macOS/Linux/Windows): load the certificate from a .pfx file.
+        # The Windows-only "cert:" PSDrive does not exist on macOS/Linux.
+        if (-not (Test-Path -LiteralPath $CertificatePath)) {
+            throw "Certificate file not found: $CertificatePath"
+        }
+        if ($CertificatePassword) {
+            $Certificate = [System.Security.Cryptography.X509Certificates.X509Certificate2]::new($CertificatePath, $CertificatePassword)
+        }
+        else {
+            $Certificate = [System.Security.Cryptography.X509Certificates.X509Certificate2]::new($CertificatePath)
+        }
 
-    # Auth as service principal with cert
-    Connect-AzAccount -ServicePrincipal `
-                      -Tenant $TenantId `
-                      -ApplicationId $ClientId `
-                      -CertificateThumbprint $certificateThumbprint `
-                      -ErrorAction Stop | Out-Null
+        # Auth as service principal using the certificate file
+        $azSplat = @{
+            ServicePrincipal = $true
+            Tenant           = $TenantId
+            ApplicationId    = $ClientId
+            CertificatePath  = $CertificatePath
+            ErrorAction      = 'Stop'
+        }
+        if ($CertificatePassword) { $azSplat.CertificatePassword = $CertificatePassword }
+        Connect-AzAccount @azSplat | Out-Null
+    }
+    else {
+        # Guard: a valid thumbprint is 40 hex characters. If the value looks like a file
+        # path (or an existing file), the user almost certainly meant -CertificatePath.
+        if ($certificateThumbprint -notmatch '^[0-9A-Fa-f]{40}$') {
+            $looksLikePath = ($certificateThumbprint -match '[\\/]') -or
+                             ($certificateThumbprint -match '\.pfx$') -or
+                             (Test-Path -LiteralPath $certificateThumbprint -ErrorAction SilentlyContinue)
+            if ($looksLikePath) {
+                throw "The value passed to -certificateThumbprint looks like a file path, not a 40-character thumbprint. On macOS/Linux use the certificate-file parameter instead, e.g.:`n    ./Perform-TenantAssessment.ps1 -ClientId <id> -TenantId <id> -CertificatePath '$certificateThumbprint' -CertificatePassword (Read-Host 'PFX password' -AsSecureString)"
+            }
+            throw "'-certificateThumbprint' does not look like a valid 40-character certificate thumbprint: '$certificateThumbprint'"
+        }
+
+        # Windows: look the certificate up by thumbprint in the current-user store
+        if (-not (Test-Path -Path 'cert:\')) {
+            throw "The Windows certificate store (cert:\) is not available on this platform. Use -CertificatePath with a .pfx file instead."
+        }
+        $CertStorePath = "cert:\CurrentUser\My\$CertificateThumbprint"
+        $Certificate   = Get-Item $CertStorePath -ErrorAction Stop
+
+        # Auth as service principal with cert
+        Connect-AzAccount -ServicePrincipal `
+                          -Tenant $TenantId `
+                          -ApplicationId $ClientId `
+                          -CertificateThumbprint $certificateThumbprint `
+                          -ErrorAction Stop | Out-Null
+    }
 
     # Get Graph token
     $tokenObject = Get-AzAccessToken -ResourceUrl "https://graph.microsoft.com/" -ErrorAction Stop
 
-    # Keep plain token for REST calls
-    $GraphAccessTokenPlain = [string]$tokenObject.Token
-
-    # Ensure token is SecureString – required by Connect-MgGraph -AccessToken
+    # Az.Accounts 5.x returns .Token as a SecureString by default; older versions
+    # return a plaintext string. Handle both so the plaintext token used for REST
+    # calls is always the real token (a [string] cast on a SecureString yields the
+    # literal "System.Security.SecureString", which would break every REST call).
     if ($tokenObject.Token -is [System.Security.SecureString]) {
-        $secureToken = $tokenObject.Token
+        $secureToken           = $tokenObject.Token
+        $GraphAccessTokenPlain = [System.Net.NetworkCredential]::new('', $secureToken).Password
     }
     else {
-        $secureToken = ConvertTo-SecureString -String $GraphAccessTokenPlain -AsPlainText -Force
+        $GraphAccessTokenPlain = [string]$tokenObject.Token
+        $secureToken           = ConvertTo-SecureString -String $GraphAccessTokenPlain -AsPlainText -Force
     }
 
     # Feed token into Graph – bypasses ClientCertificateCredential/MSAL logging issue
@@ -464,7 +644,7 @@ if ($ConditionalAccessPoliciesJSON -ne $null) {
 
     $ConditionalAccessPolicies = $ConditionalAccessPoliciesJSON | ConvertFrom-Json
 
-    $CAOutput   = @()
+    $CAOutput   = [System.Collections.Generic.List[PSObject]]::new()
     $CAHeadings = @(
         "displayName",
         "createdDateTime",
@@ -527,7 +707,7 @@ if ($ConditionalAccessPoliciesJSON -ne $null) {
             }
         }
 
-        $CAOutput += $Row
+        $CAOutput.Add($Row)
     }
 }
 
@@ -593,7 +773,7 @@ foreach ($Site in $Sharepoint) {
         ##NOTE: Change for Non-English Tenants
         $Site.'Site URL' = $DriveLookup.Replace('/Shared%20Documents', '')
     }
-    $Site.TeamID = ($TeamGroups | Where-Object { $_.url -contains $site.'site url' }).id
+    $Site.TeamID = ($TeamGroups | Where-Object { $_.url -eq $site.'Site URL' }).id
 }
 
 $ProgressStatus = "Getting Mailbox Usage report..."
@@ -835,13 +1015,13 @@ UpdateProgress
 $ProgressTracker++
 
 ##Collect Mailbox statistics
-$MailboxStats = @()
-foreach ($user in ($users | Where-Object { ($_.mail -ne $null ) -and ($_.userType -eq "Member") })) {
+$MailboxStats = [System.Collections.Generic.List[PSCustomObject]]::new()
+foreach ($user in ($users | Where-Object { ($null -ne $_.mail) -and ($_.userType -eq "Member") })) {
     $stats = $MailboxStatsReport | Where-Object { $_.'User Principal Name' -eq $user.userprincipalname }
     if ($stats) {
         $stats | Add-Member -MemberType NoteProperty -Name ObjectID           -Value $user.id   -Force
         $stats | Add-Member -MemberType NoteProperty -Name Primarysmtpaddress -Value $user.mail -Force
-        $MailboxStats += $stats
+        $MailboxStats.Add($stats)
     }
 }
 
@@ -852,7 +1032,7 @@ $ProgressTracker++
 $i = 0
 
 ##Collect Archive Statistics
-$ArchiveStats      = @()
+$ArchiveStats      = [System.Collections.Generic.List[PSCustomObject]]::new()
 [array]$ArchiveMailboxes = Get-EXOMailbox -Archive -ResultSize unlimited
 foreach ($archive in $ArchiveMailboxes) {
     $ProgressStatus = "Getting archive mailbox statistics $i of $($ArchiveMailboxes.count)..."
@@ -861,7 +1041,7 @@ foreach ($archive in $ArchiveMailboxes) {
     $stats = Get-EXOMailboxStatistics $archive.PrimarySmtpAddress -Archive
     $stats | Add-Member -MemberType NoteProperty -Name ObjectID           -Value $archive.ExternalDirectoryObjectId -Force
     $stats | Add-Member -MemberType NoteProperty -Name Primarysmtpaddress -Value $archive.primarysmtpaddress       -Force
-    $ArchiveStats += $stats
+    $ArchiveStats.Add($stats)
 }
 
 $ProgressStatus = "Getting mail contacts..."
@@ -905,8 +1085,11 @@ if ($IncludeMailboxPermissions) {
                 AccessRight               = $permission.accessRights -join ';'
                 GrantedTo                 = $Permission.user
             }
-            
-            $PermissionOutput.Add($PermissionObject) = Get-EXORecipientPermission $mailbox.UserPrincipalName | Where-Object { $_.Trustee -ne "NT AUTHORITY\SELF" }
+
+            $PermissionOutput.Add($PermissionObject)
+        }
+
+        [array]$RecipientPermissions = Get-EXORecipientPermission $mailbox.UserPrincipalName | Where-Object { $_.Trustee -ne "NT AUTHORITY\SELF" }
 
         foreach ($permission in $RecipientPermissions) {
             $PermissionObject = [PSCustomObject]@{
@@ -917,8 +1100,9 @@ if ($IncludeMailboxPermissions) {
                 AccessRight               = $permission.accessRights -join ';'
                 GrantedTo                 = $Permission.trustee
             }
-            
+
             $PermissionOutput.Add($PermissionObject)
+        }
     }
     $ProgressTracker++
 }
@@ -947,10 +1131,13 @@ UpdateProgress
 $ProgressTracker++
 
 ##MX Record Check
-$MXRecordsObject = @()
+$MXRecordsObject = [System.Collections.Generic.List[Object]]::new()
 foreach ($domain in $orgdetails.verifieddomains) {
     try {
-        $MXRecordsObject += Resolve-DnsName -Name $domain.name -Type mx -ErrorAction SilentlyContinue
+        $mxResult = Get-MxRecordsCompat -DomainName $domain.name
+        if ($mxResult) {
+            $MXRecordsObject.AddRange([Object[]]$mxResult)
+        }
     }
     catch {
         Write-Host "Error obtaining MX Record for $($domain.name)"
@@ -1137,6 +1324,12 @@ catch {
 $ProgressStatus = "Finalizing..."
 UpdateProgress
 $ProgressTracker++
+
+# Clear the plaintext Graph token from memory and tear down sessions
+$GraphAccessTokenPlain = $null
+Remove-Variable -Name GraphAccessTokenPlain, secureToken, tokenObject -ErrorAction SilentlyContinue
+try { Disconnect-MgGraph -ErrorAction SilentlyContinue | Out-Null } catch {}
+try { Disconnect-ExchangeOnline -Confirm:$false -ErrorAction SilentlyContinue } catch {}
 
 # === Runtime timer: record end time and print summary ===
 $ScriptEndTime = Get-Date

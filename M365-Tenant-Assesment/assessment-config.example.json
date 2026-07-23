@@ -1,0 +1,7 @@
+{
+    "_comment": "Copy this file to assessment-config.json and fill in your values. Any value here is used by Perform-TenantAssessment.ps1 when the matching parameter is not passed on the command line. Do NOT store the .pfx password here - you are prompted for it at runtime.",
+    "ClientId": "00000000-0000-0000-0000-000000000000",
+    "TenantId": "00000000-0000-0000-0000-000000000000",
+    "CertificatePath": "./TenantAssessment.pfx",
+    "CertificateThumbprint": ""
+}
