@@ -93,15 +93,6 @@ Try {
     ## Get the Exchange Online API permission ID
     $EXOpermission = $EXOapi.AppRoles | Where-Object { $_.Value -eq 'Exchange.ManageAsApp' }
     $params.RequiredResourceAccess = @{
-        ResourceAppId  = $EXOapi.AppId
-        ResourceAccess = @(
-            @{
-                Id   = $EXOpermission.id
-                Type = "Role"
-            }
-        )
-    }
-    $params.RequiredResourceAccess = @{
         ResourceAppId  = "00000003-0000-0000-c000-000000000000"
         ResourceAccess = @(
             @{
