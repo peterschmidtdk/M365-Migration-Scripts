@@ -1,0 +1,19 @@
+# --- macOS cruft ---
+.DS_Store
+**/.DS_Store
+
+# --- Secrets / credentials (NEVER commit) ---
+# Certificate files (contain private keys)
+*.pfx
+*.p12
+*.pem
+*.key
+# Personal / tenant-specific config (use assessment-config.example.json as the template)
+assessment-config.json
+**/assessment-config.json
+
+# --- Generated assessment output ---
+# Perform-TenantAssessment.ps1 writes the workbook into a TenantAssessment folder
+TenantAssessment/
+**/TenantAssessment/
+TenantAssessment-*.xlsx
