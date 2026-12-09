@@ -22,7 +22,7 @@ Results are exported to **CSV / Excel-friendly format** for further analysis.
 
 # Credit
 
-This script is a modified version og the original work by **Sean McAvinue**, who has done an amazing job with the initial script.
+This script is an updated and modified version of the original work by **Sean McAvinue**, who has done an amazing job with the initial script.
 
 Original resources:
 - GitHub: https://github.com/smcavinue  
